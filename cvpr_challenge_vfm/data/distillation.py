@@ -13,7 +13,7 @@ class DistillationDataset(Dataset):
     """Pairs TAP-CT patch grids with SPECTRE combiner CLS targets.
 
     Accepts multiple SPECTRE embedding directories (e.g., per-condition) and
-    indexes by scan stem. The teacher CLS is the first 1080 dims of y_hat.
+    indexes by scan stem.
     """
 
     def __init__(

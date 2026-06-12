@@ -127,9 +127,9 @@ def extract_grid_and_poolers(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Extract FLARE TAP-CT grids")
+    parser = argparse.ArgumentParser(description="Extract TAP-CT grids")
     parser.add_argument(
-        "--input-dir", type=str, required=True, help="FLARE train_part directory"
+        "--input-dir", type=str, required=True, help="Train scans directory"
     )
     parser.add_argument(
         "--output-dir", type=str, required=True, help="Output dir for .npz files"
