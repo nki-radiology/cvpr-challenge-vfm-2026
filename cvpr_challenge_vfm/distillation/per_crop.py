@@ -291,7 +291,7 @@ def main():
     p.add_argument("--pad-d", type=int, default=16)
     p.add_argument("--pad-h", type=int, default=16)
     p.add_argument("--pad-w", type=int, default=16)
-    p.add_argument("--hidden-dim", type=int, default=768)
+    p.add_argument("--hidden-dim", type=int, default=1024)
     p.add_argument("--batch-size", type=int, default=32)
     p.add_argument("--epochs", type=int, default=50)
     p.add_argument("--lr", type=float, default=1e-3)

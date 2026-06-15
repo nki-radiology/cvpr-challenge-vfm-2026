@@ -17,7 +17,7 @@
 #   --job-name       JOB_NAME       distill_per_crop
 #   --gpus           GPUS           2           GPUs per node (DDP world size)
 #   --pad            PAD            16          Sub-grid pad size (cube; sets d/h/w)
-#   --hidden-dim     HIDDEN_DIM     768
+#   --hidden-dim     HIDDEN_DIM     1024
 #   --batch-size     BATCH_SIZE     32
 #   --epochs         EPOCHS         50
 #   --lr             LR             1e-3
@@ -42,7 +42,7 @@ LOG_DIR="${LOG_DIR:-}"
 JOB_NAME="${JOB_NAME:-distill_per_crop}"
 GPUS="${GPUS:-2}"
 PAD="${PAD:-16}"
-HIDDEN_DIM="${HIDDEN_DIM:-768}"
+HIDDEN_DIM="${HIDDEN_DIM:-1024}"
 BATCH_SIZE="${BATCH_SIZE:-32}"
 EPOCHS="${EPOCHS:-50}"
 LR="${LR:-1e-3}"
