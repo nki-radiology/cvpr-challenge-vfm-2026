@@ -5,11 +5,8 @@ import torch.nn.functional as F
 from scipy.ndimage import binary_dilation
 
 from cvpr_challenge_vfm.utils.constants import (
-    PATCH_SIZE,
-    SPECTRE_CROP_SIZE,
     SPECTRE_MM_XY,
     SPECTRE_MM_Z,
-    SPECTRE_TARGET_SPACING,
     TARGET_XY,
 )
 
@@ -142,53 +139,55 @@ def extract_spectre_crop_sub_grid(grid: torch.Tensor, center, tile_size):
     return sub
 
 
-def spectre_crop_to_tapct_grid(
-    crop_origin_ras,  # (x, y, z) voxel origin in 1×1×2 mm space
-    native_shape,  # (X, Y, Z) RAS native voxels
-    native_spacing,  # (sx, sy, sz) mm
-    grid_shape,  # (Dg, Hg, Wg) TAP-CT grid shape
+def map_spectre_crop_to_grid(
+    crop_xyz: np.ndarray,  # (3,) int — (x0, y0, z0) in resampled RAS voxels
+    resampled_shape: np.ndarray,  # (3,) (X_rs, Y_rs, Z_rs) at SPECTRE (1,1,2) mm
+    grid_shape: tuple,  # (grid_d, grid_h, grid_w)
+    crop_size: tuple = (128, 128, 64),  # SPECTRE crop voxels in (x, y, z)
 ):
-    """Map a SPECTRE crop position to TAP-CT grid indices (start, end per axis).
+    """Return (d_start, d_end, h_start, h_end, w_start, w_end) integer ranges
+    indexing into the TAP-CT grid (LPS-DHW). Ranges are half-open."""
+    x0, y0, z0 = int(crop_xyz[0]), int(crop_xyz[1]), int(crop_xyz[2])
+    cx, cy, cz = crop_size
+    X_rs, Y_rs, Z_rs = (
+        int(resampled_shape[0]),
+        int(resampled_shape[1]),
+        int(resampled_shape[2]),
+    )
+    gd, gh, gw = grid_shape
 
-    Returns (gz0, gz1, gy0, gy1, gx0, gx1) — inclusive start, exclusive end.
-    TAP-CT grid axes: (Z_depth, Y_height, X_width) in LPS voxels, 4×8×8 patches.
-    """
-    x_r, y_r, z_r = crop_origin_ras
-    X, Y, Z = native_shape
-    sx, sy, sz = native_spacing
-    cx, cy, cz = SPECTRE_CROP_SIZE  # (128, 128, 64)
+    # Fractional bbox in RAS span
+    fx_lo, fx_hi = x0 / max(1, X_rs), (x0 + cx) / max(1, X_rs)
+    fy_lo, fy_hi = y0 / max(1, Y_rs), (y0 + cy) / max(1, Y_rs)
+    fz_lo, fz_hi = z0 / max(1, Z_rs), (z0 + cz) / max(1, Z_rs)
 
-    # Physical mm region (RAS, relative to scan origin)
-    x_mm = (x_r * SPECTRE_TARGET_SPACING[0], (x_r + cx) * SPECTRE_TARGET_SPACING[0])
-    y_mm = (y_r * SPECTRE_TARGET_SPACING[1], (y_r + cy) * SPECTRE_TARGET_SPACING[1])
-    z_mm = (z_r * SPECTRE_TARGET_SPACING[2], (z_r + cz) * SPECTRE_TARGET_SPACING[2])
+    fx_lo, fx_hi = max(0.0, min(1.0, fx_lo)), max(0.0, min(1.0, fx_hi))
+    fy_lo, fy_hi = max(0.0, min(1.0, fy_lo)), max(0.0, min(1.0, fy_hi))
+    fz_lo, fz_hi = max(0.0, min(1.0, fz_lo)), max(0.0, min(1.0, fz_hi))
 
-    # Native RAS voxels
-    x_n = (int(x_mm[0] / sx), int(np.ceil(x_mm[1] / sx)))
-    y_n = (int(y_mm[0] / sy), int(np.ceil(y_mm[1] / sy)))
-    z_n = (int(z_mm[0] / sz), int(np.ceil(z_mm[1] / sz)))
+    # RAS Z → LPS D (same direction in TAP-CT loader)
+    d_start = int(np.floor(fz_lo * gd))
+    d_end = int(np.ceil(fz_hi * gd))
+    # RAS Y → LPS H is flipped
+    h_start = int(np.floor((1.0 - fy_hi) * gh))
+    h_end = int(np.ceil((1.0 - fy_lo) * gh))
+    # RAS X → LPS W is flipped
+    w_start = int(np.floor((1.0 - fx_hi) * gw))
+    w_end = int(np.ceil((1.0 - fx_lo) * gw))
 
-    # RAS → LPS (flip X and Y)
-    x_lps = (X - x_n[1], X - x_n[0])
-    y_lps = (Y - y_n[1], Y - y_n[0])
-    # Z unchanged
+    # Guarantee at least one voxel
+    d_start = max(0, min(gd - 1, d_start))
+    d_end = max(d_start + 1, min(gd, d_end))
+    h_start = max(0, min(gh - 1, h_start))
+    h_end = max(h_start + 1, min(gh, h_end))
+    w_start = max(0, min(gw - 1, w_start))
+    w_end = max(w_start + 1, min(gw, w_end))
+    return d_start, d_end, h_start, h_end, w_start, w_end
 
-    # LPS native voxels → TAP-CT resized XY voxels (224 wide)
-    x_r2 = (x_lps[0] * TARGET_XY / X, x_lps[1] * TARGET_XY / X)
-    y_r2 = (y_lps[0] * TARGET_XY / Y, y_lps[1] * TARGET_XY / Y)
-    # Z kept at native (TAP-CT only pads to multiple of 4)
 
-    # Grid cells (patches are 4×8×8 voxels in Z×Y×X)
-    gz0 = int(z_n[0] / PATCH_SIZE[0])
-    gz1 = int(np.ceil(z_n[1] / PATCH_SIZE[0]))
-    gy0 = int(y_r2[0] / PATCH_SIZE[1])
-    gy1 = int(np.ceil(y_r2[1] / PATCH_SIZE[1]))
-    gx0 = int(x_r2[0] / PATCH_SIZE[2])
-    gx1 = int(np.ceil(x_r2[1] / PATCH_SIZE[2]))
-
-    Dg, Hg, Wg = grid_shape
-    gz0, gz1 = max(0, gz0), min(Dg, gz1)
-    gy0, gy1 = max(0, gy0), min(Hg, gy1)
-    gx0, gx1 = max(0, gx0), min(Wg, gx1)
-
-    return gz0, gz1, gy0, gy1, gx0, gx1
+def pad_or_trilerp(sub: torch.Tensor, target: tuple) -> torch.Tensor:
+    """Bring sub (C, d, h, w) to (C, td, th, tw) via trilinear interpolation."""
+    td, th, tw = target
+    sub = sub.unsqueeze(0)  # (1, C, d, h, w)
+    out = F.interpolate(sub, size=(td, th, tw), mode="trilinear", align_corners=False)
+    return out.squeeze(0)

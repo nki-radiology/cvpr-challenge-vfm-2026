@@ -105,7 +105,7 @@ mkdir -p "${OUTPUT_DIR}" "${LOG_DIR}"
 cd ${PROJECT_DIR}
 source .venv/bin/activate
 
-python "cvpr_challenge_vfm/extraction/tapct.py" \
+python "cvpr_challenge_vfm/extraction/tapct_extract.py" \
     --input-dir "${INPUT_DIR}" \
     --output-dir "${OUTPUT_DIR}" \
     --target-xy ${TARGET_XY} \

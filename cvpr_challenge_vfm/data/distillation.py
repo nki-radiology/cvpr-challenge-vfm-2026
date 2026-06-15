@@ -3,10 +3,12 @@ from pathlib import Path
 
 import numpy as np
 import torch
-import torch.nn.functional as F
 from torch.utils.data import Dataset
 
-from cvpr_challenge_vfm.utils.helpers import spectre_crop_to_tapct_grid
+from cvpr_challenge_vfm.utils.helpers import (
+    map_spectre_crop_to_grid,
+    pad_or_trilerp,
+)
 
 
 class DistillationDataset(Dataset):
@@ -22,6 +24,7 @@ class DistillationDataset(Dataset):
         spectre_dirs: list[str],
         crop_depth_size: int = 48,
         augment: bool = True,
+        stem_filter: set[str] | None = None,
     ):
         self.crop_depth_size = crop_depth_size
         self.augment = augment
@@ -30,12 +33,15 @@ class DistillationDataset(Dataset):
         grid_lookup = {}
         for gd in grid_dirs:
             for f in Path(gd).glob("*.npz"):
-                grid_lookup[f.stem] = str(f)
+                if stem_filter is None or f.stem in stem_filter:
+                    grid_lookup[f.stem] = str(f)
 
         # Index all SPECTRE embeddings by stem (prefer first hit if dup)
         spectre_lookup = {}
         for sd in spectre_dirs:
-            for f in Path(sd).glob("*.h5"):
+            for f in Path(sd).glob("*.npz"):
+                if stem_filter is not None and f.stem not in stem_filter:
+                    continue
                 if f.stem not in spectre_lookup:
                     spectre_lookup[f.stem] = str(f)
 
@@ -95,109 +101,88 @@ class DistillationDataset(Dataset):
 
 
 class PerCropDistillDataset(Dataset):
-    """Serves (sub_grid, teacher_cls) pairs drawn from random scans.
-
-    Each __getitem__:
-      1. Pick a random scan
-      2. Pick a random crop from its N_crops
-      3. Load TAP-CT grid, extract sub-grid for that crop
-      4. Pad/resize sub-grid to fixed shape for batching
-      5. Return (sub_grid, teacher_cls)
-    """
+    """Pair TAP-CT grids with SPECTRE per-crop backbone CLS, one sample = one crop."""
 
     def __init__(
         self,
         grid_dirs: list[str],
         target_dirs: list[str],
-        min_patches_per_dim: int = 2,
-        pad_to=(16, 16, 16),  # (Dk, Hk, Wk) — fixed sub-grid size for batching
+        pad_d: int = 16,
+        pad_h: int = 16,
+        pad_w: int = 16,
+        stem_filter: set[str] | None = None,
+        crops_per_scan: int = 5,
     ):
-        self.pad_to = pad_to
-        self.min_patches = min_patches_per_dim
+        """
+        crops_per_scan: samples drawn per scan per epoch. __len__ = n_scans * crops_per_scan.
+        Each __getitem__ picks scan = idx // crops_per_scan and a random crop_idx from that
+        scan's SPECTRE npz. This matches the original training pattern (~1919 batches * 32
+        on 12k scans => ~5 samples/scan/epoch).
+        """
+        self.pad = (pad_d, pad_h, pad_w)
+        self.crops_per_scan = crops_per_scan
 
-        # Index grids by stem — prefer .npy (true mmap) over .npz
-        grid_lookup = {}
+        # stem -> grid path (npz)
+        grid_map = {}
         for gd in grid_dirs:
-            for f in Path(gd).glob("*.npy"):
-                grid_lookup[f.stem] = str(f)
-            # Fallback: include any .npz files that haven't been converted
-            for f in Path(gd).glob("*.npz"):
-                if f.stem not in grid_lookup:
-                    grid_lookup[f.stem] = str(f)
+            for p in Path(gd).glob("*.npz"):
+                if stem_filter is None or p.stem in stem_filter:
+                    grid_map.setdefault(p.stem, p)
 
-        # Index per-crop targets by stem
-        self.pairs = []
+        # stem -> target path (npz with backbone_cls + crop_positions + metadata)
+        target_map = {}
         for td in target_dirs:
-            for f in Path(td).glob("*.npz"):
-                if f.stem in grid_lookup:
-                    self.pairs.append((grid_lookup[f.stem], str(f)))
+            for p in Path(td).glob("*.npz"):
+                if stem_filter is None or p.stem in stem_filter:
+                    target_map.setdefault(p.stem, p)
 
-        if not self.pairs:
-            raise ValueError("No matched grid/target pairs")
-        print(f"PerCropDistillDataset: {len(self.pairs)} paired scans")
+        common = sorted(set(grid_map) & set(target_map))
+        if not common:
+            raise RuntimeError("No matching grid/target pairs found")
 
-    def __len__(self):
-        # Virtual length: 10 random crops per scan per epoch
-        return len(self.pairs) * 10
-
-    def __getitem__(self, index):
-        scan_idx = index // 10
-        grid_path, target_path = self.pairs[scan_idx]
-
-        # Load targets (small file, full load is fine)
-        td = np.load(target_path)
-        backbone_cls = td["backbone_cls"]  # (N, 1080)
-        crop_positions = td["crop_positions"]  # (N, 3) (x, y, z) in RAS at 1×1×2mm
-        native_shape = td["native_shape"]  # (X, Y, Z)
-        native_spacing = td["native_spacing"]  # (sx, sy, sz)
-
-        n_crops = backbone_cls.shape[0]
-
-        # Retry picking a crop with enough TAP-CT overlap (some crops may have near-zero size after mapping)
-        for _ in range(5):
-            crop_idx = random.randint(0, n_crops - 1)
-
-            # Memory-mapped grid load (true mmap on .npy, falls back to full-read on .npz)
-            if grid_path.endswith(".npy"):
-                grid = np.load(grid_path, mmap_mode="r")  # real memory map
-            else:
-                with np.load(grid_path, mmap_mode="r") as d:
-                    grid = d["grid"]  # .npz — full read
-            grid_shape = grid.shape[:3]
-            gz0, gz1, gy0, gy1, gx0, gx1 = spectre_crop_to_tapct_grid(
-                crop_positions[crop_idx],
-                native_shape,
-                native_spacing,
-                grid_shape,
-            )
-            dk = gz1 - gz0
-            hk = gy1 - gy0
-            wk = gx1 - gx0
-
-            if dk < self.min_patches or hk < self.min_patches or wk < self.min_patches:
-                continue
-
-            # Materialize sub-grid (tiny region, fast with real mmap)
-            sub = np.array(grid[gz0:gz1, gy0:gy1, gx0:gx1])
-            break
-        else:
-            # No valid crop after 5 retries — fall back to full grid
-            if grid_path.endswith(".npy"):
-                sub = np.array(np.load(grid_path, mmap_mode="r"))
-            else:
-                with np.load(grid_path) as d:
-                    sub = np.array(d["grid"])
-            crop_idx = 0  # arbitrary target
-
-        target_cls = backbone_cls[crop_idx]  # (1080,)
-
-        # Resize sub-grid to fixed shape for batching (trilinear interp)
-        sub_t = (
-            torch.from_numpy(sub).permute(3, 0, 1, 2).unsqueeze(0)
-        )  # (1, 768, dk, hk, wk)
-        sub_resized = F.interpolate(
-            sub_t, size=self.pad_to, mode="trilinear", align_corners=False
+        # stem -> (grid_path, target_path, n_crops)
+        self.scans = []
+        for stem in common:
+            with np.load(target_map[stem]) as d:
+                n_crops = int(d["backbone_cls"].shape[0])
+            self.scans.append((stem, grid_map[stem], target_map[stem], n_crops))
+        print(
+            f"PerCropDistillDataset: {len(self.scans)} paired scans "
+            f"(len={len(self.scans) * self.crops_per_scan} at crops_per_scan={self.crops_per_scan})",
+            flush=True,
         )
-        sub_final = sub_resized[0]  # (768, Dk, Hk, Wk)
 
-        return sub_final, torch.from_numpy(target_cls).float()
+    def __len__(self) -> int:
+        return len(self.scans) * self.crops_per_scan
+
+    def __getitem__(self, index: int):
+        scan_idx = index % len(self.scans)
+        stem, grid_path, target_path, n_crops = self.scans[scan_idx]
+        crop_i = random.randrange(n_crops)
+        try:
+            with np.load(target_path) as td:
+                backbone_cls = td["backbone_cls"][crop_i]  # (1080,)
+                crop_pos = td["crop_positions"][
+                    crop_i
+                ]  # (3,) xyz in resampled RAS voxels
+                resampled_shape = td["resampled_shape"]  # (3,) X,Y,Z
+        except Exception:
+            return self.__getitem__((index + 1) % len(self))
+
+        try:
+            with np.load(grid_path) as gd:
+                grid_np = gd["grid"]  # (D, H, W, 768) fp16 or fp32
+        except Exception:
+            return self.__getitem__((index + 1) % len(self))
+
+        gd_, gh_, gw_ = grid_np.shape[:3]
+        d0, d1, h0, h1, w0, w1 = map_spectre_crop_to_grid(
+            crop_pos, resampled_shape, (gd_, gh_, gw_)
+        )
+        sub = grid_np[d0:d1, h0:h1, w0:w1, :]  # (d, h, w, 768)
+        sub = torch.from_numpy(np.ascontiguousarray(sub)).float()
+        sub = sub.permute(3, 0, 1, 2).contiguous()  # (768, d, h, w)
+
+        sub = pad_or_trilerp(sub, self.pad)  # (768, pad_d, pad_h, pad_w)
+        target = torch.from_numpy(np.ascontiguousarray(backbone_cls)).float()
+        return sub, target
